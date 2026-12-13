@@ -1,0 +1,239 @@
+TARGET := iphone:clang:latest:16.0
+ARCHS  := arm64
+
+TWEAK_NAME        := NoredBar
+NoredBar_FILES    := Tweak.xm
+NoredBar_FRAMEWORKS := UIKit Foundation
+NoredBar_CFLAGS   := -fobjc-arc -Wno-deprecated-declarations
+
+INSTALL_TARGET_PROCESSES := SpringBoard
+
+# 目标机：iPhone 8（A11 / arm64），iOS 16.7.x，Dopamine 无根（palera1n -l 同为 rootless）
+# 无根包必须带 THEOS_PACKAGE_SCHEME=rootless，否则会装到 / 而不是 /var/jb：
+#   make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+THEOS_PACKAGE_SCHEME = rootless
+
+include $(THEOS)/makefiles/common.mk
+include $(THEOS_MAKE_PATH)/tweak.mk
+# NoRedBar
+
+iOS 16 上通过改分辨率开启全面屏（X）手势后，状态栏顶部会出现一条红色故障条（社区里常引用的 `rdar:45025538` 就是指这个现象）。这个插件从 SpringBoard 侧把这条红条的绘制抹掉，附带一个隐藏底部小白条的开关。
+
+两条独立生效的路径，任一命中就够用：
+
+1. hook 状态栏样式属性（`UIStatusBarStyleAttributes.backgroundColor`）强制透明——主路；
+2. 每 1 秒扫一次状态栏窗口，把颜色判定为红色系的背景刷成透明——兜底，不依赖私有类名。
+
+## 目录
+
+```
+NoredBar/
+├─ Makefile
+├─ control
+├─ Tweak.xm                     # 全部逻辑
+├─ layout/var/mobile/Library/Preferences/com.local.noredbar.plist
+└─ .github/workflows/build.yml  # 没有 Mac 也能出 deb
+```
+
+## 编译
+
+本工程是 theos 项目，需要 theos + iOS SDK。Windows 本机没有 clang / iOS SDK，编不出 Mach-O，只能在下面两种环境里出 deb：
+
+**macOS / Linux / WSL**
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+cd NoredBar
+make package FINALPACKAGE=1        # Makefile 已默认 rootless，包会装进 /var/jb
+```
+
+产物在 `packages/com.local.noredbar_0.1.0+rootless_iphoneos-arm64.deb`。要 rootful 版就加 `THEOS_PACKAGE_SCHEME=`（留空）。
+
+目标机已按 iPhone 8 / iOS 16.7.x 固定：`ARCHS = arm64`，`TARGET` 最低 16.0。
+
+**没有 Mac、也没有 Linux：用 GitHub Actions**
+
+把整个 `NoredBar` 目录推到一个空仓库，Actions 会自动跑 `build.yml`，跑完在 artifact 里下载 `NoredBar-deb`，rootless 和 rootful 两个包都在里面。
+
+## 安装
+
+- rootful：Sileo / Filza 直接装 deb，装完 respring；
+- rootless：必须用 `THEOS_PACKAGE_SCHEME=rootless` 编出来的那个包，装进 `/var/jb`；
+- 开关文件：`/var/mobile/Library/Preferences/com.local.noredbar.plist`
+  - `HideHomeBar` → 隐藏小白条
+  - `FixRedStatusBar` → 抹红条
+  - 改完注销（respring）生效。
+
+## 卸载
+
+```bash
+apt remove com.local.noredbar
+```
+
+或者 Sileo 里卸载，然后 respring。
+
+## 必须先确认的事
+
+- **这套东西需要越狱。** iPhone SE 3 / A15 在 iOS 16 上没有可用越狱（palera1n 只支持 checkm8，也就是 A11 及以下）；Dopamine 覆盖 15.0–16.6.1 的部分设备。机型不对的话 deb 装了也加载不起来。
+- 插件是"抹颜色"式修复，不改变分辨率本身，所以 UI 被横向压扁、部分 App 布局错位这些问题依然存在。想让状态栏彻底正常，最稳的仍然是按社区经验把分辨率放到 2340×1080 及以上。
+- 代码未在真机编译验证过（本机无工具链），`%hook` 的私有类名在个别系统版本上可能 hook 不中，那种情况靠第 2 条兜底扫描处理。
+- 装完如果 SpringBoard 反复重启进安全模式，说明注入出了问题，用 `apt remove` 卸掉即可恢复。
+// NoredBar —— 消除 iOS 16 改分辨率开启 X 手势后状态栏顶部的红色故障条
+// 附带：隐藏底部小白条（可选）
+//
+// 原理说明：
+//   红条不是某个可见的 UI 控件，而是状态栏在"设备尺寸与分辨率不匹配"时
+//   退化到 background-activity（录音/通话那种）样式后画出来的底色。
+//   本插件做两件事：
+//     1) 直接 hook 状态栏样式属性，强制背景为透明；
+//     2) 定时扫描状态栏窗口，把判定为"红色"的背景色抹成透明（兜底）。
+//   两条路同时开着，任一命中就够用。
+
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+
+#define PREFS_ID @"com.local.noredbar"
+
+static BOOL gHideHomeBar = YES;   // 隐藏底部小白条
+static BOOL gScrubRed    = YES;   // 抹掉红条
+
+#pragma mark - 开关读取
+
+static void LoadPrefs(void) {
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:PREFS_ID];
+    id a = [d objectForKey:@"HideHomeBar"];
+    id b = [d objectForKey:@"FixRedStatusBar"];
+    gHideHomeBar = a ? [d boolForKey:@"HideHomeBar"] : YES;
+    gScrubRed    = b ? [d boolForKey:@"FixRedStatusBar"] : YES;
+}
+
+#pragma mark - 颜色判定
+
+static BOOL ColorIsRed(UIColor *color) {
+    if (!color) return NO;
+    if (CGColorGetAlpha(color.CGColor) < 0.05) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) return NO;   // 图案色/非 RGB 跳过
+    if (a < 0.05) return NO;
+    // 红色系：R 高、G/B 低。阈值放宽一点，覆盖系统那条偏橙的故障红。
+    return (r > 0.50 && g < 0.45 && b < 0.45 && r - g > 0.20 && r - b > 0.20);
+}
+
+static BOOL NameLooksLikeStatusBar(NSString *name) {
+    if (name.length == 0) return NO;
+    return [name containsString:@"StatusBar"];
+}
+
+static void ScrubSubviews(UIView *view, NSInteger depth) {
+    if (!view || depth > 8) return;
+    if (ColorIsRed(view.backgroundColor)) {
+        view.backgroundColor = [UIColor clearColor];
+    }
+    for (UIView *sub in [view.subviews copy]) {
+        ScrubSubviews(sub, depth + 1);
+    }
+}
+
+static void ScrubStatusBarRed(void) {
+    if (!gScrubRed) return;
+
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return;
+
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (!NameLooksLikeStatusBar(NSStringFromClass([w class]))) continue;
+                if (ColorIsRed(w.backgroundColor)) w.backgroundColor = [UIColor clearColor];
+                ScrubSubviews(w, 0);
+            }
+        }
+    }
+}
+
+#pragma mark - 定时兜底扫描
+
+static dispatch_source_t gTimer = NULL;
+
+static void StartScrubTimer(void) {
+    if (gTimer || !gScrubRed) return;
+    gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(gTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                              (uint64_t)(1.0 * NSEC_PER_SEC),
+                              (uint64_t)(0.1 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(gTimer, ^{
+        ScrubStatusBarRed();
+    });
+    dispatch_resume(gTimer);
+}
+
+#pragma mark - Hook：状态栏样式属性（主路）
+
+%hook UIStatusBarStyleAttributes
+- (UIColor *)backgroundColor { return [UIColor clearColor]; }
+%end
+
+%hook _UIStatusBarStyleAttributes
+- (UIColor *)backgroundColor { return [UIColor clearColor]; }
+%end
+
+// 状态栏视图自身被刷底色时，直接拦掉
+%hook _UIStatusBar
+- (void)setBackgroundColor:(UIColor *)color {
+    %orig([UIColor clearColor]);
+}
+%end
+
+%hook UIStatusBar
+- (void)setBackgroundColor:(UIColor *)color {
+    %orig([UIColor clearColor]);
+}
+%end
+
+#pragma mark - Hook：隐藏小白条
+
+%hook UIViewController
+- (BOOL)prefersHomeIndicatorAutoHidden {
+    if (gHideHomeBar) return YES;
+    return %orig;
+}
+%end
+
+#pragma mark - 入口
+
+%ctor {
+    LoadPrefs();
+
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    if ([bundleID isEqualToString:@"com.apple.springboard"]) {
+        // SpringBoard 里红条才会出现，也只需要在这里定时扫
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            StartScrubTimer();
+            ScrubStatusBarRed();
+        });
+
+        // 收到这些通知时立刻补扫一次，避免等下一个 tick
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        for (NSString *name in @[UIApplicationDidBecomeActiveNotification,
+                                 UIApplicationDidFinishLaunchingNotification]) {
+            [nc addObserverForName:name object:nil queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *note) {
+                ScrubStatusBarRed();
+            }];
+        }
+    }
+}
+Package: com.local.noredbar
+Name: NoRedBar
+Version: 0.1.0
+Architecture: iphoneos-arm
+Description: 消除 iOS 16 改分辨率开启全面屏手势后状态栏顶部的红色故障条（rdar:45025538），可同时隐藏底部小白条。
+Homepage: https://github.com/
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: mobilesubstrate
