@@ -185,6 +185,18 @@ jobs:
           </plist>
           PLIST_EOF
 
+          # 注入范围：默认只注入 SpringBoard（红条就在它的状态栏里）
+          # 若想让“隐藏底部小白条”在所有 App 生效，把 Bundles 那行换成：Mode = "Any";
+          cat > NoredBar.plist <<'FILTER_EOF'
+          {
+              Filter = {
+                  Bundles = (
+                      "com.apple.springboard",
+                  );
+              };
+          }
+          FILTER_EOF
+
           ls -lR
 
       - name: 安装 theos
