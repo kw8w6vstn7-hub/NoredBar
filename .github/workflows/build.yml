@@ -1,11 +1,8 @@
-# 手机端一键出 deb
-# 用法：GitHub 上新建仓库 → Add file → Create new file →
-#      文件名填 .github/workflows/build.yml → 把本文件内容整段粘进去 → Commit changes
-#      → Actions 页面等绿勾 → 进那次运行，页面底部 Artifacts 下载 deb-rootless
-name: build-deb
+name: build-respanel
 
 on:
   push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -14,230 +11,327 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 生成工程文件
+      - name: 安装编译依赖
         run: |
-          mkdir -p layout/var/mobile/Library/Preferences
+          sudo apt-get update || true
+          for p in build-essential fakeroot rsync curl perl zip git xz-utils dpkg-dev ca-certificates libxml2 libtinfo6 libplist-utils libio-compress-lzma-perl libarchive-tar-perl libdigest-sha-perl libfile-copy-recursive-perl; do
+            sudo apt-get install -y --no-install-recommends "$p" || echo "skip $p"
+          done
 
-          cat > control <<'CTRL_EOF'
-          Package: com.local.noredbar
-          Name: NoRedBar
-          Version: 0.3.0
-          Architecture: iphoneos-arm
-          Description: 消除 iOS 16 改分辨率开启全面屏手势后状态栏顶部的红色故障条（rdar:45025538），可同时隐藏底部小白条。
+      - name: 安装 theos 与工具链
+        run: |
+          set -e
+          export THEOS=$HOME/theos
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/theos/theos.git "$THEOS"
+          test -f "$THEOS/bin/dm.pl" || ls -l "$THEOS/bin/"
+          curl -L --retry 3 -o /tmp/tc.tar.xz https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
+          mkdir -p "$THEOS/toolchain"
+          tar -xJf /tmp/tc.tar.xz -C "$THEOS/toolchain"
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+          "$THEOS/bin/install-sdk" latest
+
+      - name: 写源码
+        run: |
+          set -e
+          PROJ=/tmp/proj
+          rm -rf "$PROJ"
+          mkdir -p "$PROJ/Resources" "$PROJ/layout/DEBIAN" "$PROJ/layout/Library/PreferenceBundles" "$PROJ/layout/Library/PreferenceLoader/Preferences"
+
+          cat > "$PROJ/control" <<'EOFCTRL'
+          Package: com.local.respanel
+          Name: ResPanel
+          Version: 1.0.0
+          Architecture: iphoneos-arm64
           Maintainer: local
           Author: local
           Section: Tweaks
-          Depends: mobilesubstrate
-          CTRL_EOF
+          Priority: optional
+          Depends: firmware (>= 14.0), mobilesubstrate
+          Description: 在设置里修改渲染分辨率
+           设置 → 分辨率，可直接编辑 canvas_width / canvas_height，或点选预设值。
+           写入 /var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist。
+           改完需要完整关机重启才生效。
+          EOFCTRL
 
-          cat > Makefile <<'MK_EOF'
+          cat > "$PROJ/Makefile" <<'EOFMAKE'
+          ARCHS := arm64
           TARGET := iphone:clang:latest:16.0
-          ARCHS  := arm64
-
-          TWEAK_NAME        := NoredBar
-          NoredBar_FILES    := Tweak.xm
-          NoredBar_FRAMEWORKS := UIKit Foundation QuartzCore
-          NoredBar_CFLAGS   := -fobjc-arc -Wno-deprecated-declarations
-
-          INSTALL_TARGET_PROCESSES := SpringBoard
-
-          THEOS_PACKAGE_SCHEME = rootless
 
           include $(THEOS)/makefiles/common.mk
-          include $(THEOS_MAKE_PATH)/tweak.mk
-          MK_EOF
 
-          cat > Tweak.xm <<'TWEAK_EOF'
-          // NoredBar 0.3 —— 消除 iOS 16 改分辨率开启 X 手势后状态栏顶部红条（rdar:45025538）
-          // 思路：只动“屏幕顶部 + 整屏宽 + 高度不大”的那条带子。
-          //  不全局拦截 setBackgroundColor，避免误伤图标角标等其它红色元素；
-          //  也不隐藏整块视图，避免把状态栏里的时钟、信号一起弄没。
+          BUNDLE_NAME := ResPanelPrefs
+          ResPanelPrefs_FILES := RootListController.m
+          ResPanelPrefs_FRAMEWORKS := UIKit Foundation CoreFoundation
+          ResPanelPrefs_LDFLAGS := -undefined dynamic_lookup
+          ResPanelPrefs_CFLAGS := -fobjc-arc -Wno-deprecated-declarations
+          ResPanelPrefs_INSTALL_PATH := /Library/PreferenceBundles
 
+          include $(THEOS_MAKE_PATH)/bundle.mk
+          EOFMAKE
+
+          cat > "$PROJ/RootListController.m" <<'EOFSRC'
           #import <UIKit/UIKit.h>
-          #import <QuartzCore/QuartzCore.h>
+          #import <Foundation/Foundation.h>
+          #import <CoreFoundation/CoreFoundation.h>
 
-          #define PREFS_ID @"com.local.noredbar"
-          #define LOADED_MARK @"/var/mobile/Library/Preferences/com.local.noredbar.loaded"
+          static NSString *const kDomain = @"com.apple.iokit.IOMobileGraphicsFamily";
+          static NSString *const kPlistPath = @"/var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist";
 
-          static BOOL gHideHomeBar = YES;
-          static BOOL gFixRed      = YES;
+          @interface PSSpecifier : NSObject
+          + (instancetype)preferenceSpecifierNamed:(NSString *)name
+                                           target:(id)target
+                                              set:(SEL)set
+                                              get:(SEL)get
+                                           detail:(Class)detail
+                                             cell:(long)cell
+                                             edit:(Class)edit;
+          + (instancetype)groupSpecifierWithName:(NSString *)name;
+          - (void)setProperty:(id)value forKey:(NSString *)key;
+          - (id)propertyForKey:(NSString *)key;
+          - (void)setButtonAction:(SEL)action;
+          @end
 
-          static void LoadPrefs(void) {
-              NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:PREFS_ID];
-              id a = [d objectForKey:@"HideHomeBar"];
-              id b = [d objectForKey:@"FixRedStatusBar"];
-              gHideHomeBar = a ? [d boolForKey:@"HideHomeBar"] : YES;
-              gFixRed      = b ? [d boolForKey:@"FixRedStatusBar"] : YES;
-          }
+          @interface PSListController : UIViewController
+          - (NSArray *)specifiers;
+          - (void)reloadSpecifiers;
+          @end
 
-          static BOOL RGBIsRed(float r, float g, float b) {
-              return (r > 0.55f && g < 0.45f && b < 0.45f && (r - g) > 0.25f && (r - b) > 0.25f);
-          }
-
-          static BOOL ColorIsRed(UIColor *color) {
-              if (!color || color == [UIColor clearColor]) return NO;
-              CGFloat r = 0, g = 0, b = 0, a = 0;
-              if (![color getRed:&r green:&g blue:&b alpha:&a]) return NO;
-              if (a < 0.05) return NO;
-              return RGBIsRed(r, g, b);
-          }
-
-          static BOOL CGColorIsRed(CGColorRef cg) {
-              if (!cg) return NO;
-              if (CGColorGetAlpha(cg) < 0.05) return NO;
-              return ColorIsRed([UIColor colorWithCGColor:cg]);
-          }
-
-          static BOOL ContentsIsRed(id contents) {
-              if (![contents isKindOfClass:[UIImage class]]) return NO;
-              CGImageRef img = ((UIImage *)contents).CGImage;
-              if (!img) return NO;
-              unsigned char px[4] = {0, 0, 0, 0};
-              CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-              CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, kCGImageAlphaPremultipliedLast);
-              CGContextDrawImage(ctx, CGRectMake(0, 0, 1, 1), img);
-              CGContextRelease(ctx);
-              CGColorSpaceRelease(cs);
-              return RGBIsRed(px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f);
-          }
-
-          // 只在“屏幕顶部、整屏宽、高度不大”的条带上动手，绝不碰角标等其它红色元素
-          static void FixTopBand(UIView *view, CGSize screen, NSInteger depth) {
-              if (!view || depth > 4) return;
-              CGRect f = [view convertRect:view.bounds toView:nil];
-              BOOL atTop = (f.origin.y >= -30.0 && f.origin.y <= 60.0);
-              BOOL wide  = (f.size.width >= screen.width * 0.85);
-              BOOL shortH = (f.size.height > 0.5 && f.size.height <= 90.0);
-              if (atTop && wide && shortH) {
-                  if (ColorIsRed(view.backgroundColor)) view.backgroundColor = [UIColor clearColor];
-                  if (CGColorIsRed(view.layer.backgroundColor)) view.layer.backgroundColor = NULL;
-                  if (ContentsIsRed(view.layer.contents)) view.layer.contents = nil;
+          static NSInteger readCanvas(NSString *key, NSInteger fallback) {
+              NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kPlistPath];
+              id v = d ? d[key] : nil;
+              if (v) return [v integerValue];
+              NSInteger r = fallback;
+              CFPropertyListRef cf = CFPreferencesCopyAppValue((__bridge CFStringRef)key,
+                                                              (__bridge CFStringRef)kDomain);
+              if (cf) {
+                  r = [(__bridge NSNumber *)cf integerValue];
+                  CFRelease(cf);
               }
-              for (UIView *sub in [view.subviews copy]) FixTopBand(sub, screen, depth + 1);
+              return r;
           }
 
-          static void ScrubAll(void) {
-              if (!gFixRed) return;
-              UIApplication *app = [UIApplication sharedApplication];
-              if (!app) return;
-              NSMutableArray *wins = [NSMutableArray array];
-              if (@available(iOS 13.0, *)) {
-                  for (UIScene *scene in app.connectedScenes) {
-                      if ([scene isKindOfClass:[UIWindowScene class]])
-                          [wins addObjectsFromArray:((UIWindowScene *)scene).windows];
-                  }
+          static BOOL writeCanvas(NSString *key, NSInteger value) {
+              long lv = (long)value;
+              CFNumberRef num = CFNumberCreate(NULL, kCFNumberLongType, &lv);
+              if (num) {
+                  CFPreferencesSetAppValue((__bridge CFStringRef)key, num, (__bridge CFStringRef)kDomain);
+                  CFRelease(num);
               }
-              if (wins.count == 0) [wins addObjectsFromArray:app.windows];
-              for (UIWindow *w in wins) {
-                  CGSize sz = w.bounds.size;
-                  if (ColorIsRed(w.backgroundColor)) w.backgroundColor = [UIColor clearColor];
-                  FixTopBand(w, sz, 0);
+              CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
+              NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:kPlistPath] mutableCopy];
+              if (!d) d = [NSMutableDictionary dictionary];
+              d[key] = @(value);
+              return [d writeToFile:kPlistPath atomically:YES];
+          }
+
+          static void showMsg(UIViewController *vc, NSString *title, NSString *msg) {
+              UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+                                                                         message:msg
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+              [vc presentViewController:a animated:YES completion:nil];
+          }
+
+          @interface ResPanelRootListController : PSListController
+          @end
+
+          @implementation ResPanelRootListController
+
+          - (id)init {
+              self = [super init];
+              if (self) self.title = @"分辨率";
+              return self;
+          }
+
+          - (NSString *)currentText {
+              return [NSString stringWithFormat:@"%ld × %ld",
+                      (long)readCanvas(@"canvas_width", 750),
+                      (long)readCanvas(@"canvas_height", 1334)];
+          }
+
+          - (NSArray *)specifiers {
+              NSMutableArray *arr = [NSMutableArray array];
+
+              PSSpecifier *g0 = [PSSpecifier groupSpecifierWithName:@"当前画布"];
+              [g0 setProperty:kPlistPath forKey:@"footerText"];
+              [arr addObject:g0];
+              [arr addObject:[PSSpecifier preferenceSpecifierNamed:[self currentText]
+                                                            target:self set:nil get:nil detail:nil cell:4 edit:nil]];
+
+              PSSpecifier *g1 = [PSSpecifier groupSpecifierWithName:@"自定义"];
+              [g1 setProperty:@"竖屏 宽 × 高，单位像素。iPhone 8 原始 750 × 1334。改完必须关机重启，注销无效。" forKey:@"footerText"];
+              [arr addObject:g1];
+
+              PSSpecifier *w = [PSSpecifier preferenceSpecifierNamed:@"宽度 canvas_width"
+                                                              target:self
+                                                                 set:@selector(setWidth:specifier:)
+                                                                 get:@selector(widthValue:)
+                                                              detail:nil cell:8 edit:nil];
+              [w setProperty:@(UIKeyboardTypeNumberPad) forKey:@"keyboardType"];
+              [arr addObject:w];
+
+              PSSpecifier *h = [PSSpecifier preferenceSpecifierNamed:@"高度 canvas_height"
+                                                              target:self
+                                                                 set:@selector(setHeight:specifier:)
+                                                                 get:@selector(heightValue:)
+                                                              detail:nil cell:8 edit:nil];
+              [h setProperty:@(UIKeyboardTypeNumberPad) forKey:@"keyboardType"];
+              [arr addObject:h];
+
+              [arr addObject:[PSSpecifier groupSpecifierWithName:@"一键预设"]];
+
+              NSArray *labels = @[@"828 × 1472（4.7 寸推荐档）", @"1920 × 887（16 上偏移小）", @"2340 × 1080（较不易出红条）", @"恢复原始 750 × 1334"];
+              NSArray *sels = @[@"preset828", @"preset1920", @"preset2340", @"presetOrigin"];
+              for (NSUInteger i = 0; i < labels.count; i++) {
+                  PSSpecifier *b = [PSSpecifier preferenceSpecifierNamed:labels[i]
+                                                                  target:self
+                                                                     set:nil get:nil detail:nil cell:13 edit:nil];
+                  [b setButtonAction:NSSelectorFromString(sels[i])];
+                  [arr addObject:b];
+              }
+
+              PSSpecifier *g3 = [PSSpecifier groupSpecifierWithName:@"出问题怎么恢复"];
+              [g3 setProperty:@"设置 → 显示与亮度 → 视图，先切放大再切回标准即可还原。花屏就长按电源键强制重启。" forKey:@"footerText"];
+              [arr addObject:g3];
+
+              return arr;
+          }
+
+          - (id)widthValue:(PSSpecifier *)spec {
+              return [NSString stringWithFormat:@"%ld", (long)readCanvas(@"canvas_width", 750)];
+          }
+
+          - (id)heightValue:(PSSpecifier *)spec {
+              return [NSString stringWithFormat:@"%ld", (long)readCanvas(@"canvas_height", 1334)];
+          }
+
+          - (void)commit:(NSString *)raw key:(NSString *)key min:(NSInteger)min max:(NSInteger)max {
+              NSString *trim = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+              if (trim.length == 0) return;
+              NSInteger v = trim.integerValue;
+              if (v < min || v > max) {
+                  showMsg(self, @"数值不合法", [NSString stringWithFormat:@"请输入 %ld 到 %ld 之间的整数", (long)min, (long)max]);
+                  return;
+              }
+              if (!writeCanvas(key, v)) {
+                  showMsg(self, @"写入失败", @"没能写入画布配置，请确认越狱环境正常。");
               }
           }
 
-          static dispatch_source_t gTimer = NULL;
-
-          static void StartTimer(void) {
-              if (gTimer || !gFixRed) return;
-              gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-              dispatch_source_set_timer(gTimer,
-                                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                                        (uint64_t)(1.5 * NSEC_PER_SEC),
-                                        (uint64_t)(0.2 * NSEC_PER_SEC));
-              dispatch_source_set_event_handler(gTimer, ^{ ScrubAll(); });
-              dispatch_resume(gTimer);
+          - (void)setWidth:(id)value specifier:(PSSpecifier *)spec {
+              [self commit:[value description] key:@"canvas_width" min:320 max:4000];
           }
 
-          %hook UIViewController
-          - (BOOL)prefersHomeIndicatorAutoHidden {
-              if (gHideHomeBar) return YES;
-              return %orig;
+          - (void)setHeight:(id)value specifier:(PSSpecifier *)spec {
+              [self commit:[value description] key:@"canvas_height" min:480 max:4000];
           }
-          %end
 
-          %ctor {
-              LoadPrefs();
-              NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
-              if (![bid isEqualToString:@"com.apple.springboard"]) return;
-              [[NSFileManager defaultManager] createFileAtPath:LOADED_MARK contents:[NSData data] attributes:nil];
-              NSLog(@"[NoredBar] loaded 0.3 fixRed=%d hideHomeBar=%d", gFixRed, gHideHomeBar);
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                             dispatch_get_main_queue(), ^{
-                  StartTimer();
-                  ScrubAll();
-              });
-              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
-                                                              object:nil queue:[NSOperationQueue mainQueue]
-                                                          usingBlock:^(NSNotification *n) { ScrubAll(); }];
-              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                              object:nil queue:[NSOperationQueue mainQueue]
-                                                          usingBlock:^(NSNotification *n) { ScrubAll(); }];
+          - (void)applyPresetWidth:(NSInteger)w height:(NSInteger)h {
+              writeCanvas(@"canvas_width", w);
+              writeCanvas(@"canvas_height", h);
+              [self reloadSpecifiers];
+              showMsg(self, @"已写入",
+                      [NSString stringWithFormat:@"canvas_width = %ld\ncanvas_height = %ld\n\n请完整关机重启后才生效（注销不行）。", (long)w, (long)h]);
           }
-          TWEAK_EOF
 
-          cat > layout/var/mobile/Library/Preferences/com.local.noredbar.plist <<'PLIST_EOF'
+          - (void)preset828 { [self applyPresetWidth:828 height:1472]; }
+          - (void)preset1920 { [self applyPresetWidth:1920 height:887]; }
+          - (void)preset2340 { [self applyPresetWidth:2340 height:1080]; }
+          - (void)presetOrigin { [self applyPresetWidth:750 height:1334]; }
+
+          @end
+          EOFSRC
+
+          cat > "$PROJ/layout/DEBIAN/postinst" <<'EOFPOST'
+          #!/bin/sh
+          killall -9 Preferences 2>/dev/null || true
+          exit 0
+          EOFPOST
+          chmod 755 "$PROJ/layout/DEBIAN/postinst"
+
+          cat > "$PROJ/Resources/Info.plist" <<'EOFINFO'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-          	<key>HideHomeBar</key>
-          	<true/>
-          	<key>FixRedStatusBar</key>
-          	<true/>
+          	<key>CFBundleDevelopmentRegion</key>
+          	<string>en</string>
+          	<key>CFBundleExecutable</key>
+          	<string>ResPanelPrefs</string>
+          	<key>CFBundleIdentifier</key>
+          	<string>com.local.respanel</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundlePackageType</key>
+          	<string>BNDL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>1.0.0</string>
+          	<key>CFBundleVersion</key>
+          	<string>1.0.0</string>
+          	<key>NSPrincipalClass</key>
+          	<string>ResPanelRootListController</string>
           </dict>
           </plist>
-          PLIST_EOF
+          EOFINFO
 
-          # 注入范围：默认只注入 SpringBoard（红条就在它的状态栏里）
-          # 若想让“隐藏底部小白条”在所有 App 生效，把 Bundles 那行换成：Mode = "Any";
-          cat > NoredBar.plist <<'FILTER_EOF'
-          {
-              Filter = {
-                  Bundles = (
-                      "com.apple.springboard",
-                  );
-              };
-          }
-          FILTER_EOF
+          cat > "$PROJ/layout/Library/PreferenceLoader/Preferences/ResPanel.plist" <<'EOFENTRY'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>entry</key>
+          	<dict>
+          		<key>bundle</key>
+          		<string>ResPanelPrefs</string>
+          		<key>cell</key>
+          		<string>PSLinkCell</string>
+          		<key>detail</key>
+          		<string>ResPanelRootListController</string>
+          		<key>isController</key>
+          		<true/>
+          		<key>label</key>
+          		<string>分辨率</string>
+          	</dict>
+          </dict>
+          </plist>
+          EOFENTRY
 
-          ls -lR
+          echo "=== 文件树 ==="
+          find "$PROJ" -type f | sort
 
-      - name: 安装 theos
+      - name: 编译并打包
         run: |
-          set -x
-          sudo apt-get update || true
-          for p in build-essential fakeroot rsync curl perl zip git xz-utils dpkg-dev ca-certificates libxml2 libxml2-16 libtinfo6 libplist-utils libio-compress-lzma-perl libarchive-tar-perl libdigest-sha-perl libfile-copy-recursive-perl; do
-            sudo apt-get install -y "$p" || echo "跳过 $p (此系统无该包名)"
-          done
-          sudo update-alternatives --set fakeroot /usr/bin/fakeroot-sysv || true
-
+          set -e
           export THEOS=$HOME/theos
-          rm -rf "$THEOS"
-          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/theos/theos.git "$THEOS"
-          ls "$THEOS/vendor/dm.pl" | head -3
-          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
-
-          curl -fL --retry 3 -o /tmp/toolchain.tar.xz \
-            https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
-          tar -xJf /tmp/toolchain.tar.xz -C "$THEOS/toolchain/"
-          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
-
-          "$THEOS/bin/install-sdk" latest
-          ls "$THEOS/sdks"
-
-          # 打包脚本 dm.pl 依赖 Perl 的 lzma 模块，缺了会报 "Make Package 需要 dm.pl"
-          perl -MIO::Compress::Lzma -e 'print "IO::Compress::Lzma ok\n"' || sudo apt-get install -y libio-compress-lzma-perl
-          "$THEOS/bin/dm.pl" --help | head -3
-
-      - name: 编译 rootless deb
-        run: |
-          export THEOS=$HOME/theos
-          export PATH=$THEOS/bin:$PATH
+          PROJ=/tmp/proj
+          cd "$PROJ"
           make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
-          ls -l packages
 
-      - name: 上传产物
-        uses: actions/upload-artifact@v4
+      - name: 修包（补 Info.plist / 订正架构 / 打印清单）
+        run: |
+          set -e
+          PROJ=/tmp/proj
+          cd "$PROJ"
+          ls -l packages/
+          RAW=$(ls packages/*.deb | head -1)
+          rm -rf /tmp/repack && mkdir -p /tmp/repack
+          dpkg-deb -R "$RAW" /tmp/repack
+          echo "=== 包内文件 ==="
+          find /tmp/repack -type f | sort
+          BUNDLE=$(find /tmp/repack -type d -name 'ResPanelPrefs.bundle' | head -1)
+          echo "bundle = $BUNDLE"
+          if [ -n "$BUNDLE" ] && [ ! -f "$BUNDLE/Info.plist" ]; then
+            cp Resources/Info.plist "$BUNDLE/Info.plist"
+            echo "已补 Info.plist"
+          fi
+          sed -i 's/^Architecture:.*/Architecture: iphoneos-arm64/' /tmp/repack/DEBIAN/control
+          mkdir -p "$PROJ/out"
+          dpkg-deb -b /tmp/repack "$PROJ/out/ResPanel_1.0.0.deb"
+          echo "=== control ==="
+          cat /tmp/repack/DEBIAN/control
+          ls -l "$PROJ/out/"
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: deb-rootless
-          path: packages/*.deb
+          name: deb-respanel
+          path: /tmp/proj/out/*.deb
