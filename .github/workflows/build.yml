@@ -21,7 +21,7 @@ jobs:
           cat > control <<'CTRL_EOF'
           Package: com.local.noredbar
           Name: NoRedBar
-          Version: 0.2.0
+          Version: 0.3.0
           Architecture: iphoneos-arm
           Description: 消除 iOS 16 改分辨率开启全面屏手势后状态栏顶部的红色故障条（rdar:45025538），可同时隐藏底部小白条。
           Maintainer: local
@@ -48,11 +48,10 @@ jobs:
           MK_EOF
 
           cat > Tweak.xm <<'TWEAK_EOF'
-          // NoredBar 0.2 —— 消除 iOS 16 改分辨率开启 X 手势后状态栏顶部红条（rdar:45025538）
-          // 思路：完全不猜类名。
-          //  1) 拦截 SpringBoard 内所有 UIView / CALayer 设置“红色”背景的行为，改成透明；
-          //  2) 每 1.5 秒递归扫一遍全部窗口，清理已经存在的红背景；
-          //  3) 屏幕顶部细长、且像素偏红的视图，直接隐藏。
+          // NoredBar 0.3 —— 消除 iOS 16 改分辨率开启 X 手势后状态栏顶部红条（rdar:45025538）
+          // 思路：只动“屏幕顶部 + 整屏宽 + 高度不大”的那条带子。
+          //  不全局拦截 setBackgroundColor，避免误伤图标角标等其它红色元素；
+          //  也不隐藏整块视图，避免把状态栏里的时钟、信号一起弄没。
 
           #import <UIKit/UIKit.h>
           #import <QuartzCore/QuartzCore.h>
@@ -72,7 +71,7 @@ jobs:
           }
 
           static BOOL RGBIsRed(float r, float g, float b) {
-              return (r > 0.45f && g < 0.60f && b < 0.60f && (r - g) > 0.12f && (r - b) > 0.12f);
+              return (r > 0.55f && g < 0.45f && b < 0.45f && (r - g) > 0.25f && (r - b) > 0.25f);
           }
 
           static BOOL ColorIsRed(UIColor *color) {
@@ -102,26 +101,19 @@ jobs:
               return RGBIsRed(px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f);
           }
 
-          static void KillTopStrips(UIView *view, CGSize screen, NSInteger depth) {
-              if (!view || depth > 6) return;
+          // 只在“屏幕顶部、整屏宽、高度不大”的条带上动手，绝不碰角标等其它红色元素
+          static void FixTopBand(UIView *view, CGSize screen, NSInteger depth) {
+              if (!view || depth > 4) return;
               CGRect f = [view convertRect:view.bounds toView:nil];
-              BOOL atTop = (f.origin.y > -30.0 && f.origin.y <= 45.0);
-              BOOL thin  = (f.size.height > 0.5 && f.size.height <= 120.0);
-              BOOL wide  = (f.size.width >= screen.width * 0.5);
-              if (atTop && thin && wide &&
-                  (ColorIsRed(view.backgroundColor) || ContentsIsRed(view.layer.contents))) {
-                  view.hidden = YES;
-                  view.alpha  = 0.0;
+              BOOL atTop = (f.origin.y >= -30.0 && f.origin.y <= 60.0);
+              BOOL wide  = (f.size.width >= screen.width * 0.85);
+              BOOL shortH = (f.size.height > 0.5 && f.size.height <= 90.0);
+              if (atTop && wide && shortH) {
+                  if (ColorIsRed(view.backgroundColor)) view.backgroundColor = [UIColor clearColor];
+                  if (CGColorIsRed(view.layer.backgroundColor)) view.layer.backgroundColor = NULL;
+                  if (ContentsIsRed(view.layer.contents)) view.layer.contents = nil;
               }
-              for (UIView *sub in [view.subviews copy]) KillTopStrips(sub, screen, depth + 1);
-          }
-
-          static void ScrubView(UIView *view, NSInteger depth) {
-              if (!view || depth > 12) return;
-              if (ColorIsRed(view.backgroundColor)) view.backgroundColor = [UIColor clearColor];
-              if (CGColorIsRed(view.layer.backgroundColor)) view.layer.backgroundColor = NULL;
-              if (ContentsIsRed(view.layer.contents)) { view.hidden = YES; view.alpha = 0.0; }
-              for (UIView *sub in [view.subviews copy]) ScrubView(sub, depth + 1);
+              for (UIView *sub in [view.subviews copy]) FixTopBand(sub, screen, depth + 1);
           }
 
           static void ScrubAll(void) {
@@ -139,8 +131,7 @@ jobs:
               for (UIWindow *w in wins) {
                   CGSize sz = w.bounds.size;
                   if (ColorIsRed(w.backgroundColor)) w.backgroundColor = [UIColor clearColor];
-                  ScrubView(w, 0);
-                  KillTopStrips(w, sz, 0);
+                  FixTopBand(w, sz, 0);
               }
           }
 
@@ -157,20 +148,6 @@ jobs:
               dispatch_resume(gTimer);
           }
 
-          %hook UIView
-          - (void)setBackgroundColor:(UIColor *)color {
-              if (gFixRed && ColorIsRed(color)) { %orig([UIColor clearColor]); return; }
-              %orig(color);
-          }
-          %end
-
-          %hook CALayer
-          - (void)setBackgroundColor:(CGColorRef)color {
-              if (gFixRed && CGColorIsRed(color)) { %orig(NULL); return; }
-              %orig(color);
-          }
-          %end
-
           %hook UIViewController
           - (BOOL)prefersHomeIndicatorAutoHidden {
               if (gHideHomeBar) return YES;
@@ -183,7 +160,7 @@ jobs:
               NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
               if (![bid isEqualToString:@"com.apple.springboard"]) return;
               [[NSFileManager defaultManager] createFileAtPath:LOADED_MARK contents:[NSData data] attributes:nil];
-              NSLog(@"[NoredBar] loaded 0.2 fixRed=%d hideHomeBar=%d", gFixRed, gHideHomeBar);
+              NSLog(@"[NoredBar] loaded 0.3 fixRed=%d hideHomeBar=%d", gFixRed, gHideHomeBar);
               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                              dispatch_get_main_queue(), ^{
                   StartTimer();
