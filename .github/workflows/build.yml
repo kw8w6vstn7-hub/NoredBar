@@ -198,7 +198,8 @@ jobs:
 
           export THEOS=$HOME/theos
           rm -rf "$THEOS"
-          git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/theos/theos.git "$THEOS"
+          ls "$THEOS/vendor/dm.pl" | head -3
           mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
 
           curl -fL --retry 3 -o /tmp/toolchain.tar.xz \
