@@ -191,7 +191,7 @@ jobs:
         run: |
           set -x
           sudo apt-get update || true
-          for p in build-essential fakeroot rsync curl perl zip git xz-utils dpkg-dev ca-certificates libxml2 libxml2-16 libtinfo6 libplist-utils; do
+          for p in build-essential fakeroot rsync curl perl zip git xz-utils dpkg-dev ca-certificates libxml2 libxml2-16 libtinfo6 libplist-utils libio-compress-lzma-perl libarchive-tar-perl libdigest-sha-perl libfile-copy-recursive-perl; do
             sudo apt-get install -y "$p" || echo "跳过 $p (此系统无该包名)"
           done
           sudo update-alternatives --set fakeroot /usr/bin/fakeroot-sysv || true
@@ -208,6 +208,10 @@ jobs:
 
           "$THEOS/bin/install-sdk" latest
           ls "$THEOS/sdks"
+
+          # 打包脚本 dm.pl 依赖 Perl 的 lzma 模块，缺了会报 "Make Package 需要 dm.pl"
+          perl -MIO::Compress::Lzma -e 'print "IO::Compress::Lzma ok\n"' || sudo apt-get install -y libio-compress-lzma-perl
+          "$THEOS/bin/dm.pl" --help | head -3
 
       - name: 编译 rootless deb
         run: |
