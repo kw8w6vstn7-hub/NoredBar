@@ -10,7 +10,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -189,9 +189,25 @@ jobs:
 
       - name: 安装 theos
         run: |
-          sudo apt-get update
-          sudo apt-get install -y make git curl xz-utils libplist-utils
-          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          set -x
+          sudo apt-get update || true
+          for p in build-essential fakeroot rsync curl perl zip git xz-utils dpkg-dev ca-certificates libxml2 libxml2-16 libtinfo6 libplist-utils; do
+            sudo apt-get install -y "$p" || echo "跳过 $p (此系统无该包名)"
+          done
+          sudo update-alternatives --set fakeroot /usr/bin/fakeroot-sysv || true
+
+          export THEOS=$HOME/theos
+          rm -rf "$THEOS"
+          git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+
+          curl -fL --retry 3 -o /tmp/toolchain.tar.xz \
+            https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
+          tar -xJf /tmp/toolchain.tar.xz -C "$THEOS/toolchain/"
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+
+          "$THEOS/bin/install-sdk" latest
+          ls "$THEOS/sdks"
 
       - name: 编译 rootless deb
         run: |
