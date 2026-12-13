@@ -21,7 +21,7 @@ jobs:
           cat > control <<'CTRL_EOF'
           Package: com.local.noredbar
           Name: NoRedBar
-          Version: 0.1.0
+          Version: 0.2.0
           Architecture: iphoneos-arm
           Description: 消除 iOS 16 改分辨率开启全面屏手势后状态栏顶部的红色故障条（rdar:45025538），可同时隐藏底部小白条。
           Maintainer: local
@@ -36,7 +36,7 @@ jobs:
 
           TWEAK_NAME        := NoredBar
           NoredBar_FILES    := Tweak.xm
-          NoredBar_FRAMEWORKS := UIKit Foundation
+          NoredBar_FRAMEWORKS := UIKit Foundation QuartzCore
           NoredBar_CFLAGS   := -fobjc-arc -Wno-deprecated-declarations
 
           INSTALL_TARGET_PROCESSES := SpringBoard
@@ -48,99 +48,126 @@ jobs:
           MK_EOF
 
           cat > Tweak.xm <<'TWEAK_EOF'
-          // NoredBar —— 消除 iOS 16 改分辨率开启 X 手势后状态栏顶部的红色故障条
+          // NoredBar 0.2 —— 消除 iOS 16 改分辨率开启 X 手势后状态栏顶部红条（rdar:45025538）
+          // 思路：完全不猜类名。
+          //  1) 拦截 SpringBoard 内所有 UIView / CALayer 设置“红色”背景的行为，改成透明；
+          //  2) 每 1.5 秒递归扫一遍全部窗口，清理已经存在的红背景；
+          //  3) 屏幕顶部细长、且像素偏红的视图，直接隐藏。
 
           #import <UIKit/UIKit.h>
-          #import <Foundation/Foundation.h>
-          #import <objc/runtime.h>
+          #import <QuartzCore/QuartzCore.h>
 
           #define PREFS_ID @"com.local.noredbar"
+          #define LOADED_MARK @"/var/mobile/Library/Preferences/com.local.noredbar.loaded"
 
           static BOOL gHideHomeBar = YES;
-          static BOOL gScrubRed    = YES;
+          static BOOL gFixRed      = YES;
 
           static void LoadPrefs(void) {
               NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:PREFS_ID];
               id a = [d objectForKey:@"HideHomeBar"];
               id b = [d objectForKey:@"FixRedStatusBar"];
               gHideHomeBar = a ? [d boolForKey:@"HideHomeBar"] : YES;
-              gScrubRed    = b ? [d boolForKey:@"FixRedStatusBar"] : YES;
+              gFixRed      = b ? [d boolForKey:@"FixRedStatusBar"] : YES;
+          }
+
+          static BOOL RGBIsRed(float r, float g, float b) {
+              return (r > 0.45f && g < 0.60f && b < 0.60f && (r - g) > 0.12f && (r - b) > 0.12f);
           }
 
           static BOOL ColorIsRed(UIColor *color) {
-              if (!color) return NO;
-              CGColorRef cg = color.CGColor;
-              if (!cg) return NO;
-              if (CGColorGetAlpha(cg) < 0.05) return NO;
+              if (!color || color == [UIColor clearColor]) return NO;
               CGFloat r = 0, g = 0, b = 0, a = 0;
               if (![color getRed:&r green:&g blue:&b alpha:&a]) return NO;
               if (a < 0.05) return NO;
-              return (r > 0.50 && g < 0.45 && b < 0.45 && r - g > 0.20 && r - b > 0.20);
+              return RGBIsRed(r, g, b);
           }
 
-          static BOOL NameLooksLikeStatusBar(NSString *name) {
-              if (name.length == 0) return NO;
-              return [name containsString:@"StatusBar"];
+          static BOOL CGColorIsRed(CGColorRef cg) {
+              if (!cg) return NO;
+              if (CGColorGetAlpha(cg) < 0.05) return NO;
+              return ColorIsRed([UIColor colorWithCGColor:cg]);
           }
 
-          static void ScrubSubviews(UIView *view, NSInteger depth) {
-              if (!view || depth > 8) return;
-              if (ColorIsRed(view.backgroundColor)) {
-                  view.backgroundColor = [UIColor clearColor];
+          static BOOL ContentsIsRed(id contents) {
+              if (![contents isKindOfClass:[UIImage class]]) return NO;
+              CGImageRef img = ((UIImage *)contents).CGImage;
+              if (!img) return NO;
+              unsigned char px[4] = {0, 0, 0, 0};
+              CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+              CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, kCGImageAlphaPremultipliedLast);
+              CGContextDrawImage(ctx, CGRectMake(0, 0, 1, 1), img);
+              CGContextRelease(ctx);
+              CGColorSpaceRelease(cs);
+              return RGBIsRed(px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f);
+          }
+
+          static void KillTopStrips(UIView *view, CGSize screen, NSInteger depth) {
+              if (!view || depth > 6) return;
+              CGRect f = [view convertRect:view.bounds toView:nil];
+              BOOL atTop = (f.origin.y > -30.0 && f.origin.y <= 45.0);
+              BOOL thin  = (f.size.height > 0.5 && f.size.height <= 120.0);
+              BOOL wide  = (f.size.width >= screen.width * 0.5);
+              if (atTop && thin && wide &&
+                  (ColorIsRed(view.backgroundColor) || ContentsIsRed(view.layer.contents))) {
+                  view.hidden = YES;
+                  view.alpha  = 0.0;
               }
-              for (UIView *sub in [view.subviews copy]) {
-                  ScrubSubviews(sub, depth + 1);
-              }
+              for (UIView *sub in [view.subviews copy]) KillTopStrips(sub, screen, depth + 1);
           }
 
-          static void ScrubStatusBarRed(void) {
-              if (!gScrubRed) return;
+          static void ScrubView(UIView *view, NSInteger depth) {
+              if (!view || depth > 12) return;
+              if (ColorIsRed(view.backgroundColor)) view.backgroundColor = [UIColor clearColor];
+              if (CGColorIsRed(view.layer.backgroundColor)) view.layer.backgroundColor = NULL;
+              if (ContentsIsRed(view.layer.contents)) { view.hidden = YES; view.alpha = 0.0; }
+              for (UIView *sub in [view.subviews copy]) ScrubView(sub, depth + 1);
+          }
+
+          static void ScrubAll(void) {
+              if (!gFixRed) return;
               UIApplication *app = [UIApplication sharedApplication];
               if (!app) return;
+              NSMutableArray *wins = [NSMutableArray array];
               if (@available(iOS 13.0, *)) {
                   for (UIScene *scene in app.connectedScenes) {
-                      if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-                      for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                          if (!NameLooksLikeStatusBar(NSStringFromClass([w class]))) continue;
-                          if (ColorIsRed(w.backgroundColor)) w.backgroundColor = [UIColor clearColor];
-                          ScrubSubviews(w, 0);
-                      }
+                      if ([scene isKindOfClass:[UIWindowScene class]])
+                          [wins addObjectsFromArray:((UIWindowScene *)scene).windows];
                   }
+              }
+              if (wins.count == 0) [wins addObjectsFromArray:app.windows];
+              for (UIWindow *w in wins) {
+                  CGSize sz = w.bounds.size;
+                  if (ColorIsRed(w.backgroundColor)) w.backgroundColor = [UIColor clearColor];
+                  ScrubView(w, 0);
+                  KillTopStrips(w, sz, 0);
               }
           }
 
           static dispatch_source_t gTimer = NULL;
 
-          static void StartScrubTimer(void) {
-              if (gTimer || !gScrubRed) return;
+          static void StartTimer(void) {
+              if (gTimer || !gFixRed) return;
               gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
               dispatch_source_set_timer(gTimer,
                                         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                                        (uint64_t)(1.0 * NSEC_PER_SEC),
-                                        (uint64_t)(0.1 * NSEC_PER_SEC));
-              dispatch_source_set_event_handler(gTimer, ^{
-                  ScrubStatusBarRed();
-              });
+                                        (uint64_t)(1.5 * NSEC_PER_SEC),
+                                        (uint64_t)(0.2 * NSEC_PER_SEC));
+              dispatch_source_set_event_handler(gTimer, ^{ ScrubAll(); });
               dispatch_resume(gTimer);
           }
 
-          %hook UIStatusBarStyleAttributes
-          - (UIColor *)backgroundColor { return [UIColor clearColor]; }
-          %end
-
-          %hook _UIStatusBarStyleAttributes
-          - (UIColor *)backgroundColor { return [UIColor clearColor]; }
-          %end
-
-          %hook _UIStatusBar
+          %hook UIView
           - (void)setBackgroundColor:(UIColor *)color {
-              %orig([UIColor clearColor]);
+              if (gFixRed && ColorIsRed(color)) { %orig([UIColor clearColor]); return; }
+              %orig(color);
           }
           %end
 
-          %hook UIStatusBar
-          - (void)setBackgroundColor:(UIColor *)color {
-              %orig([UIColor clearColor]);
+          %hook CALayer
+          - (void)setBackgroundColor:(CGColorRef)color {
+              if (gFixRed && CGColorIsRed(color)) { %orig(NULL); return; }
+              %orig(color);
           }
           %end
 
@@ -153,22 +180,21 @@ jobs:
 
           %ctor {
               LoadPrefs();
-              NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-              if ([bundleID isEqualToString:@"com.apple.springboard"]) {
-                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                                 dispatch_get_main_queue(), ^{
-                      StartScrubTimer();
-                      ScrubStatusBarRed();
-                  });
-                  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-                  for (NSString *name in @[UIApplicationDidBecomeActiveNotification,
-                                           UIApplicationDidFinishLaunchingNotification]) {
-                      [nc addObserverForName:name object:nil queue:[NSOperationQueue mainQueue]
-                                  usingBlock:^(NSNotification *note) {
-                          ScrubStatusBarRed();
-                      }];
-                  }
-              }
+              NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+              if (![bid isEqualToString:@"com.apple.springboard"]) return;
+              [[NSFileManager defaultManager] createFileAtPath:LOADED_MARK contents:[NSData data] attributes:nil];
+              NSLog(@"[NoredBar] loaded 0.2 fixRed=%d hideHomeBar=%d", gFixRed, gHideHomeBar);
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                             dispatch_get_main_queue(), ^{
+                  StartTimer();
+                  ScrubAll();
+              });
+              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                                              object:nil queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *n) { ScrubAll(); }];
+              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                              object:nil queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *n) { ScrubAll(); }];
           }
           TWEAK_EOF
 
